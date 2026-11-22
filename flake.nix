@@ -49,6 +49,7 @@
             cargoLock.lockFile = ./Cargo.lock;
 
             nativeCheckInputs = [
+              pkgs.cacert
               pkgs.git
               pkgs.jujutsu
             ];
