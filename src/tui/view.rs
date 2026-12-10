@@ -1,10 +1,11 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::checkout::Vcs;
 use crate::config::RepoMatch;
@@ -18,61 +19,82 @@ use super::app::{
 use super::picker::Picker;
 use super::theme;
 
-const ACCENT: Color = theme::MAUVE;
+const ACCENT: Color = theme::BLUE;
 const YELLOW: Color = theme::YELLOW;
-const DIM: Color = theme::OVERLAY1;
+const DIM: Color = theme::MUTED;
 const SESSION: Color = theme::GREEN;
-const SELECTED_BG: Color = theme::SURFACE0;
+const SELECTED_BG: Color = theme::SELECTED_BG;
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+const SESSION_TAG: &str = "● session";
 
-const MAIN_KEYS: &str = "↵ open · tab workspace · ^s status · ^t assign · ^p priority · ^e comment · ^n new · ^o browser · ^f project · ^u ^d scroll · ^r refresh · esc quit";
-const DISPATCH_KEYS: &str =
-    "↵ start · ↑↓ agent · tab repo · ^w checkout · alt-↵ newline · esc back";
+const MAIN_KEYS: &[&str] = &[
+    "↵ open",
+    "tab workspace",
+    "^s status",
+    "^t assign",
+    "^p priority",
+    "^e comment",
+    "^n new",
+    "^o browser",
+    "^f project",
+    "^u ^d scroll",
+    "^r refresh",
+    "esc quit",
+];
+const DISPATCH_KEYS: &[&str] = &[
+    "↵ start",
+    "↑↓ agent",
+    "tab repo",
+    "^w checkout",
+    "alt-↵ newline",
+    "esc back",
+];
 
 pub fn draw(frame: &mut Frame, app: &mut App, frame_count: usize) {
-    let keys = if matches!(app.mode, Mode::Dispatch(_)) {
-        DISPATCH_KEYS
-    } else {
-        MAIN_KEYS
-    };
-    let width = frame.area().width.max(1) as usize;
-    let key_lines = keys.chars().count().div_ceil(width) as u16;
-    let notice_lines = app.footer_notice().map_or(0, |(_, text)| {
-        (text.chars().count() + 1).div_ceil(width) as u16
-    });
-    let [header, body, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(4),
-        Constraint::Length(key_lines + notice_lines),
-    ])
-    .areas(frame.area());
     frame.render_widget(
-        Block::new().style(Style::new().bg(theme::BASE).fg(theme::TEXT)),
+        Block::new().style(Style::new().bg(theme::BG).fg(theme::TEXT)),
         frame.area(),
     );
+    let area = frame.area().inner(Margin::new(1, 0));
+    let dispatching = matches!(app.mode, Mode::Dispatch(_));
+    let hints = hint_lines(dispatching, area.width);
+    let width = area.width.max(1) as usize;
+    let notice_lines = app
+        .footer_notice()
+        .map_or(0, |(_, text)| text.width().max(1).div_ceil(width) as u16);
+    let [header, rule, search, hint, _, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(if dispatching { 0 } else { 1 }),
+        Constraint::Length(hints.len() as u16),
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(notice_lines),
+    ])
+    .areas(area);
     app.hitboxes = Hitboxes::default();
     app.hitboxes.tabs = draw_header(frame, app, header, frame_count);
-    draw_footer(frame, app, footer, keys);
+    draw_rule(frame, rule);
+    frame.render_widget(Paragraph::new(hints), hint);
+    draw_footer(frame, app, footer);
 
     if let Mode::Dispatch(dispatch) = &app.mode {
         let hit = draw_dispatch(frame, app, dispatch, body);
         app.hitboxes.dispatch = hit;
         return;
     }
-    let list_height = list_height(app.visible.len(), body.height);
-    let [list, rule, detail] = Layout::vertical([
+    draw_search(frame, app, search);
+    let rows = list_rows(app);
+    let list_height = list_height(rows.len(), body.height);
+    let [list, _, rule, detail] = Layout::vertical([
         Constraint::Length(list_height),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(1),
     ])
     .areas(body);
-    draw_list(frame, app, list);
-    frame.render_widget(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(DIM)),
-        rule,
-    );
+    draw_list(frame, app, &rows, list);
+    draw_rule(frame, rule);
     draw_detail(frame, app, detail);
     app.hitboxes.detail = detail;
 
@@ -90,12 +112,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, frame_count: usize) {
             };
             let area = popup(frame.area(), 70, 14);
             frame.render_widget(Clear, area);
-            let block = Block::bordered()
-                .style(Style::new().bg(theme::MANTLE).fg(theme::TEXT))
-                .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(ACCENT))
-                .title(title)
-                .title_bottom(Line::from(hint).fg(DIM));
+            let block = popup_block(title).title_bottom(Line::from(hint).fg(DIM));
             let inner = block.inner(area);
             frame.render_widget(block, area);
             frame.render_widget(&compose.editor, inner);
@@ -108,112 +125,188 @@ fn separator() -> Span<'static> {
     Span::styled(" · ", Style::new().fg(DIM))
 }
 
+fn draw_rule(frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(Style::new().fg(theme::RULE)),
+        area,
+    );
+}
+
 fn draw_header(frame: &mut Frame, app: &App, area: Rect, frame_count: usize) -> Vec<(Rect, usize)> {
-    let mut spans = vec![Span::styled(" linrex ", Style::new().fg(ACCENT).bold())];
+    const GAP: &str = "   ";
+    let mut spans = Vec::new();
     let mut tabs = Vec::new();
-    let mut x = area.x + spans[0].width() as u16;
+    let mut x = area.x;
     for (index, workspace) in app.workspaces.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(GAP));
+            x += GAP.len() as u16;
+        }
         let status = match &workspace.load {
             WorkspaceLoad::Loading => SPINNER[frame_count % SPINNER.len()].to_owned(),
             WorkspaceLoad::Ready { .. } => app.workspace_issue_count(index).to_string(),
             WorkspaceLoad::Failed(_) => "✕".to_owned(),
         };
-        let text = format!(" {} {status} ", workspace.name);
-        let width = Span::raw(text.as_str()).width() as u16;
+        let text = format!("{} {status}", workspace.name);
+        let width = text.width() as u16;
         tabs.push((Rect::new(x, area.y, width, 1), index));
         x += width;
         spans.push(if index == app.workspace {
-            Span::styled(text, Style::new().fg(theme::CRUST).bg(ACCENT).bold())
+            Span::styled(text, Style::new().fg(ACCENT).bold())
         } else if matches!(workspace.load, WorkspaceLoad::Failed(_)) {
             Span::styled(text, Style::new().fg(theme::RED))
         } else {
             Span::styled(text, Style::new().fg(DIM))
         });
     }
-    spans.extend([
-        separator(),
-        match &app.project {
-            Some(project) => Span::styled(project.clone(), Style::new().fg(YELLOW).bold()),
-            None => Span::styled("all projects", Style::new().fg(DIM)),
-        },
-        separator(),
-        Span::styled(
-            format!(
-                "{}/{}",
-                app.visible.len(),
-                app.workspace_issue_count(app.workspace)
-            ),
-            Style::new().fg(DIM),
-        ),
-    ]);
+    frame.render_widget(Line::from(spans), area);
+
+    let mut status = Vec::new();
     if app.busy > 0 {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            SPINNER[frame_count % SPINNER.len()],
-            Style::new().fg(ACCENT),
+        status.push(Span::styled(
+            format!("{} syncing   ", SPINNER[frame_count % SPINNER.len()]),
+            Style::new().fg(YELLOW),
         ));
     }
-    frame.render_widget(Line::from(spans), area);
+    let live = app
+        .entries
+        .iter()
+        .filter(|e| e.workspace == app.workspace && app.session_for(&e.issue).is_some())
+        .count();
+    if live > 0 {
+        status.push(Span::styled("● ", Style::new().fg(SESSION)));
+        status.push(Span::styled(
+            format!(
+                "{live} {}   ",
+                if live == 1 { "session" } else { "sessions" }
+            ),
+            Style::new().fg(SESSION),
+        ));
+    }
+    status.push(Span::styled("linrex", Style::new().fg(theme::TEXT).bold()));
+    frame.render_widget(Line::from(status).right_aligned(), area);
     tabs
 }
 
-fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
-    let [search, rows_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
-    let search_line = if app.query.is_empty() {
+fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
+    let prompt = Span::styled("› ", Style::new().fg(ACCENT).bold());
+    let caret = Span::styled("▏", Style::new().fg(ACCENT));
+    let line = if app.query.is_empty() {
         Line::from(vec![
-            Span::styled(" › ", Style::new().fg(ACCENT)),
-            Span::styled("▏", Style::new().fg(ACCENT)),
-            Span::styled("fuzzy search your issues…", Style::new().fg(DIM)),
+            prompt,
+            caret,
+            Span::styled("search your issues", Style::new().fg(theme::SUBTLE)),
         ])
     } else {
-        Line::from(vec![
-            Span::styled(" › ", Style::new().fg(ACCENT)),
-            Span::raw(app.query.clone()),
-            Span::styled("▏", Style::new().fg(ACCENT)),
-        ])
+        Line::from(vec![prompt, Span::raw(app.query.clone()), caret])
     };
-    frame.render_widget(search_line, search);
+    frame.render_widget(line, area);
+    let scope = match &app.project {
+        Some(project) => Span::styled(project.clone(), Style::new().fg(YELLOW)),
+        None => Span::styled("all projects", Style::new().fg(DIM)),
+    };
+    let count = Span::styled(
+        format!(
+            "{}/{}",
+            app.visible.len(),
+            app.workspace_issue_count(app.workspace)
+        ),
+        Style::new().fg(DIM),
+    );
+    frame.render_widget(
+        Line::from(vec![scope, separator(), count]).right_aligned(),
+        area,
+    );
+}
 
-    let rows: Vec<Row> = app
+fn hint_lines(dispatching: bool, width: u16) -> Vec<Line<'static>> {
+    let keys = if dispatching {
+        DISPATCH_KEYS
+    } else {
+        MAIN_KEYS
+    };
+    let width = width.max(1) as usize;
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut used = 0;
+    for key in keys {
+        let key_width = key.width();
+        match lines.last_mut() {
+            Some(line) if used + 3 + key_width <= width => {
+                line.push(separator());
+                line.push(Span::styled(*key, Style::new().fg(DIM)));
+                used += 3 + key_width;
+            }
+            _ => {
+                lines.push(vec![Span::styled(*key, Style::new().fg(DIM))]);
+                used = key_width;
+            }
+        }
+    }
+    lines.into_iter().map(Line::from).collect()
+}
+
+enum ListRow {
+    Group {
+        name: String,
+        count: usize,
+        color: Color,
+    },
+    Gap,
+    Issue(usize),
+}
+
+fn list_rows(app: &App) -> Vec<ListRow> {
+    if app.is_searching() {
+        return (0..app.visible.len()).map(ListRow::Issue).collect();
+    }
+    let state = |index: usize| &app.entries[index].issue.state;
+    let mut rows = Vec::new();
+    let mut position = 0;
+    for group in app
         .visible
-        .iter()
-        .map(|&index| {
-            let issue = &app.entries[index].issue;
-            let marker = if app.is_starting(&app.entries[index]) {
-                Span::styled("…", Style::new().fg(ACCENT))
-            } else if app.session_for(issue).is_some() {
-                Span::styled("●", Style::new().fg(SESSION))
-            } else {
-                Span::raw(" ")
-            };
-            Row::new([
-                Cell::from(marker),
-                Cell::from(Span::styled(issue.identifier.clone(), Style::new().fg(DIM))),
-                Cell::from(Span::styled(
-                    issue.state.name.clone(),
-                    Style::new().fg(theme::status_color(&issue.state.color)),
-                )),
-                Cell::from(priority_span(issue.priority)),
-                Cell::from(issue.title.clone()),
-            ])
-        })
-        .collect();
-    let widths = [
-        Constraint::Length(1),
-        Constraint::Length(9),
-        Constraint::Length(12),
-        Constraint::Length(2),
-        Constraint::Fill(1),
-    ];
-    let empty = app.visible.is_empty();
-    let table = Table::new(rows, widths)
-        .column_spacing(1)
-        .row_highlight_style(Style::new().bg(SELECTED_BG).add_modifier(Modifier::BOLD));
-    frame.render_stateful_widget(table, rows_area, &mut app.table);
-    app.hitboxes.list = rows_area;
-    app.hitboxes.list_offset = app.table.offset();
-    if empty {
+        .chunk_by(|&a, &b| state(a).name == state(b).name)
+    {
+        if position > 0 {
+            rows.push(ListRow::Gap);
+        }
+        let first = state(group[0]);
+        rows.push(ListRow::Group {
+            name: first.name.clone(),
+            count: group.len(),
+            color: theme::status_color(&first.color),
+        });
+        rows.extend((position..position + group.len()).map(ListRow::Issue));
+        position += group.len();
+    }
+    rows
+}
+
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return format!("{text}{}", " ".repeat(width - text.width()));
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    if width > 0 {
+        out.push('…');
+        used += 1;
+    }
+    out + &" ".repeat(width.saturating_sub(used))
+}
+
+fn draw_list(frame: &mut Frame, app: &mut App, rows: &[ListRow], area: Rect) {
+    app.hitboxes.list = area;
+    if app.visible.is_empty() {
         let message = if matches!(app.workspaces[app.workspace].load, WorkspaceLoad::Loading) {
             "Loading your issues…"
         } else if !app.query.is_empty() || app.project.is_some() {
@@ -221,7 +314,140 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             "No open issues assigned to you"
         };
-        frame.render_widget(Line::from(format!("   {message}")).fg(DIM), rows_area);
+        frame.render_widget(Line::from(format!("  {message}")).fg(DIM), area);
+        return;
+    }
+
+    let height = area.height as usize;
+    let selected_row = app.selected.and_then(|s| {
+        rows.iter()
+            .position(|r| matches!(r, ListRow::Issue(i) if *i == s))
+    });
+    let mut offset = app.list_offset.min(rows.len().saturating_sub(height));
+    if let Some(row) = selected_row {
+        if row < offset {
+            offset = row;
+        } else if row >= offset + height {
+            offset = row + 1 - height;
+        }
+        if offset == row && row > 0 && height > 1 && matches!(rows[row - 1], ListRow::Group { .. })
+        {
+            offset -= 1;
+        }
+    }
+    app.list_offset = offset;
+
+    let searching = app.is_searching();
+    let issues = || app.visible.iter().map(|&i| &app.entries[i]);
+    let column = |text: fn(&Entry) -> Option<&str>, max: usize| {
+        issues()
+            .filter_map(text)
+            .map(str::width)
+            .max()
+            .unwrap_or(0)
+            .min(max)
+    };
+    let id_width = column(|e| Some(&e.issue.identifier), 12);
+    let state_width = if searching {
+        column(|e| Some(&e.issue.state.name), 14)
+    } else {
+        0
+    };
+    let project_width = if area.width >= 90 {
+        column(|e| e.issue.project.as_deref(), 20)
+    } else {
+        0
+    };
+    let session_width =
+        if issues().any(|e| app.is_starting(e) || app.session_for(&e.issue).is_some()) {
+            SESSION_TAG.width()
+        } else {
+            0
+        };
+    let trailing: usize = [state_width, project_width, session_width]
+        .iter()
+        .filter(|&&w| w > 0)
+        .map(|w| w + 2)
+        .sum();
+    let title_width = (area.width as usize).saturating_sub(2 + id_width + 1 + 2 + 1 + trailing);
+
+    app.hitboxes.list_rows = rows
+        .iter()
+        .skip(offset)
+        .take(height)
+        .map(|row| match row {
+            ListRow::Issue(index) => Some(*index),
+            ListRow::Group { .. } | ListRow::Gap => None,
+        })
+        .collect();
+
+    for (y, row) in rows.iter().skip(offset).take(height).enumerate() {
+        let rect = Rect::new(area.x, area.y + y as u16, area.width, 1);
+        let line = match row {
+            ListRow::Gap => continue,
+            ListRow::Group { name, count, color } => Line::from(vec![
+                Span::raw("  "),
+                Span::styled(name.clone(), Style::new().fg(*color).bold()),
+                Span::styled(format!(" {count}"), Style::new().fg(DIM)),
+            ]),
+            &ListRow::Issue(index) => {
+                let entry = &app.entries[app.visible[index]];
+                let issue = &entry.issue;
+                let selected = app.selected == Some(index);
+                if selected {
+                    frame
+                        .buffer_mut()
+                        .set_style(rect, Style::new().bg(SELECTED_BG));
+                }
+                let mut spans = vec![
+                    Span::styled(
+                        if selected { "› " } else { "  " },
+                        Style::new().fg(ACCENT).bold(),
+                    ),
+                    Span::styled(
+                        fit(&issue.identifier, id_width),
+                        Style::new().fg(if selected { theme::TEXT } else { DIM }),
+                    ),
+                    Span::raw(" "),
+                    priority_span(issue.priority),
+                    Span::raw(" "),
+                    Span::styled(
+                        fit(&issue.title, title_width),
+                        if selected {
+                            Style::new().fg(theme::TEXT).bold()
+                        } else {
+                            Style::new().fg(theme::TEXT)
+                        },
+                    ),
+                ];
+                if state_width > 0 {
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        fit(&issue.state.name, state_width),
+                        Style::new().fg(theme::status_color(&issue.state.color)),
+                    ));
+                }
+                if project_width > 0 {
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        fit(issue.project.as_deref().unwrap_or(""), project_width),
+                        Style::new().fg(DIM),
+                    ));
+                }
+                if session_width > 0 {
+                    spans.push(Span::raw("  "));
+                    spans.push(if app.is_starting(entry) {
+                        Span::styled("… starting", Style::new().fg(ACCENT))
+                    } else if app.session_for(issue).is_some() {
+                        Span::styled(SESSION_TAG, Style::new().fg(SESSION))
+                    } else {
+                        Span::raw("")
+                    });
+                }
+                Line::from(spans)
+            }
+        };
+        frame.render_widget(line, rect);
     }
 }
 
@@ -237,23 +463,22 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
         }
         return;
     };
-    let inner = area.inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(
         Paragraph::new(detail_text(app, entry))
             .wrap(Wrap { trim: false })
             .scroll((app.detail_scroll, 0)),
-        inner,
+        area,
     );
 }
 
 fn meta_line(entry: &Entry) -> Line<'static> {
     let issue = &entry.issue;
     let mut spans = vec![
+        Span::styled(issue.identifier.clone(), Style::new().fg(DIM)),
+        separator(),
         Span::styled(
             issue.state.name.clone(),
-            Style::new()
-                .fg(theme::status_color(&issue.state.color))
-                .bold(),
+            Style::new().fg(theme::status_color(&issue.state.color)),
         ),
         separator(),
         Span::styled(issue.priority.label(), Style::new().fg(DIM)),
@@ -278,13 +503,12 @@ fn meta_line(entry: &Entry) -> Line<'static> {
 fn detail_text(app: &App, entry: &Entry) -> Text<'static> {
     let issue = &entry.issue;
     let mut lines = vec![
-        Line::from(issue.identifier.clone()).fg(DIM),
-        Line::from(issue.title.clone()).bold(),
+        Line::from(issue.title.clone()).fg(theme::TEXT).bold(),
         meta_line(entry),
     ];
     if !issue.labels.is_empty() {
         let tags: Vec<String> = issue.labels.iter().map(|l| format!("#{l}")).collect();
-        lines.push(Line::from(tags.join(" ")).fg(DIM));
+        lines.push(Line::from(tags.join(" ")).fg(theme::PURPLE));
     }
     lines.push(session_line(app, entry));
     lines.push(Line::default());
@@ -296,11 +520,10 @@ fn detail_text(app: &App, entry: &Entry) -> Text<'static> {
     match app.comments.get(&entry.key()) {
         Some(Comments::Loaded(comments)) if comments.is_empty() => {}
         Some(Comments::Loaded(comments)) => {
-            lines.push(
-                Line::from(format!("Comments ({})", comments.len()))
-                    .fg(ACCENT)
-                    .bold(),
-            );
+            lines.push(Line::from(vec![
+                Span::raw("Comments").bold(),
+                Span::styled(format!(" {}", comments.len()), Style::new().fg(DIM)),
+            ]));
             for comment in comments {
                 lines.push(Line::default());
                 lines.push(Line::from(vec![
@@ -348,6 +571,14 @@ fn session_line(app: &App, entry: &Entry) -> Line<'static> {
         Span::styled("○ no session", Style::new().fg(DIM)),
         Span::styled(format!("  ↵ starts one · {checkout}"), Style::new().fg(DIM)),
     ])
+}
+
+fn popup_block(title: String) -> Block<'static> {
+    Block::bordered()
+        .style(Style::new().bg(theme::POPUP_BG).fg(theme::TEXT))
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme::RULE))
+        .title(Line::from(title).fg(ACCENT).bold())
 }
 
 fn draw_dispatch(
@@ -467,14 +698,10 @@ fn draw_dispatch(
         ]));
     }
     let info_height = lines.len() as u16 + 1;
-    let [info, notes] = Layout::vertical([Constraint::Length(info_height), Constraint::Min(3)])
-        .areas(area.inner(ratatui::layout::Margin::new(1, 0)));
+    let [info, notes] =
+        Layout::vertical([Constraint::Length(info_height), Constraint::Min(3)]).areas(area);
     frame.render_widget(Paragraph::new(lines), info);
-    let block = Block::bordered()
-        .style(Style::new().bg(theme::MANTLE).fg(theme::TEXT))
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
-        .title(" Notes for the agent (optional) ");
+    let block = popup_block(" Notes for the agent (optional) ".into());
     let inner = block.inner(notes);
     frame.render_widget(block, notes);
     frame.render_widget(&dispatch.notes, inner);
@@ -486,25 +713,26 @@ fn draw_dispatch(
     })
 }
 
-fn draw_footer(frame: &mut Frame, app: &App, area: Rect, keys: &str) {
-    let mut lines = Vec::new();
-    if let Some((kind, text)) = app.footer_notice() {
-        let color = match kind {
-            NoticeKind::Info => theme::BLUE,
-            NoticeKind::Error => theme::RED,
-        };
-        lines.push(Line::from(format!(" {text}")).fg(color));
-    }
-    lines.push(Line::from(keys).fg(DIM));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let Some((kind, text)) = app.footer_notice() else {
+        return;
+    };
+    let color = match kind {
+        NoticeKind::Info => theme::MUTED,
+        NoticeKind::Error => theme::RED,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(text.to_owned()).fg(color)).wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn priority_span(priority: Priority) -> Span<'static> {
     match priority {
         Priority::Urgent => Span::styled("!!", Style::new().fg(theme::RED).bold()),
-        Priority::High => Span::styled("▲ ", Style::new().fg(theme::PEACH)),
-        Priority::Medium => Span::styled("■ ", Style::new().fg(theme::YELLOW)),
-        Priority::Low => Span::styled("▼ ", Style::new().fg(DIM)),
+        Priority::High => Span::styled("▲ ", Style::new().fg(theme::ORANGE)),
+        Priority::Medium => Span::styled("■ ", Style::new().fg(theme::SUBTLE)),
+        Priority::Low => Span::styled("▼ ", Style::new().fg(theme::SUBTLE)),
         Priority::None => Span::styled("  ", Style::new()),
     }
 }
@@ -521,7 +749,7 @@ fn markdown_lines(text: &str) -> Vec<Line<'static>> {
             }
             if line.starts_with('#') {
                 return Line::from(line.trim_start_matches('#').trim().to_owned())
-                    .fg(theme::LAVENDER)
+                    .fg(theme::BLUE)
                     .bold();
             }
             if let Some(rest) = line
@@ -536,6 +764,10 @@ fn markdown_lines(text: &str) -> Vec<Line<'static>> {
         })
         .collect()
 }
+fn list_height(rows: usize, body_height: u16) -> u16 {
+    let cap = (u32::from(body_height) * 60 / 100).max(4) as u16;
+    u16::try_from(rows).unwrap_or(u16::MAX).clamp(4, cap)
+}
 fn popup(area: Rect, width: u16, height: u16) -> Rect {
     let [area] = Layout::horizontal([Constraint::Length(width.min(area.width))])
         .flex(Flex::Center)
@@ -545,23 +777,12 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
         .areas(area);
     area
 }
-fn list_height(visible: usize, body_height: u16) -> u16 {
-    let cap = (u32::from(body_height) * 45 / 100).max(4) as u16;
-    u16::try_from(visible)
-        .unwrap_or(u16::MAX)
-        .saturating_add(1)
-        .clamp(4, cap)
-}
 fn draw_picker(frame: &mut Frame, picker: &Picker) -> PickerHitbox {
     let matches = picker.matches();
     let height = (matches.len() as u16 + 4).clamp(6, 20);
     let area = popup(frame.area(), 60, height);
     frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .style(Style::new().bg(theme::MANTLE).fg(theme::TEXT))
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
-        .title(format!(" {} ", picker.title));
+    let block = popup_block(format!(" {} ", picker.title));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [query, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
@@ -606,11 +827,11 @@ mod tests {
         assert_eq!(list_height(0, 0), 4);
         assert_eq!(list_height(0, 3), 4);
         assert_eq!(list_height(2, 40), 4);
-        assert_eq!(list_height(9, 40), 10);
-        assert_eq!(list_height(100, 40), 18);
+        assert_eq!(list_height(9, 40), 9);
+        assert_eq!(list_height(100, 40), 24);
         assert_eq!(
             list_height(usize::MAX, u16::MAX),
-            (u32::from(u16::MAX) * 45 / 100) as u16
+            (u32::from(u16::MAX) * 60 / 100) as u16
         );
     }
 }

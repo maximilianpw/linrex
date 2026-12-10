@@ -6,7 +6,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 use ratatui::layout::{Position, Rect};
-use ratatui::widgets::TableState;
 use ratatui_textarea::TextArea;
 
 use crate::checkout::{Checkout, CheckoutRequest, Repo, Vcs, planned_checkout};
@@ -31,7 +30,7 @@ const SELECTION_SETTLE: Duration = Duration::from_millis(120);
 pub struct Hitboxes {
     pub tabs: Vec<(Rect, usize)>,
     pub list: Rect,
-    pub list_offset: usize,
+    pub list_rows: Vec<Option<usize>>,
     pub detail: Rect,
     pub picker: Option<PickerHitbox>,
     pub dispatch: Option<DispatchHitbox>,
@@ -231,7 +230,8 @@ pub struct App {
     pub workspace: usize,
     pub project: Option<String>,
     pub visible: Vec<usize>,
-    pub table: TableState,
+    pub selected: Option<usize>,
+    pub list_offset: usize,
     pub detail_scroll: u16,
     pub checkout_preview: Option<CheckoutPreview>,
     preview_requested: Option<IssueKey>,
@@ -280,7 +280,8 @@ impl App {
             workspace: default_workspace,
             project: None,
             visible: Vec::new(),
-            table: TableState::default(),
+            selected: None,
+            list_offset: 0,
             detail_scroll: 0,
             checkout_preview: None,
             preview_requested: None,
@@ -673,7 +674,15 @@ impl App {
                 scored.push((index, score));
             }
         }
-        let ranked = !self.query.trim().is_empty();
+        let ranked = self.is_searching();
+        let mut state_position: HashMap<&str, f64> = HashMap::new();
+        for &(index, _) in &scored {
+            let state = &self.entries[index].issue.state;
+            state_position
+                .entry(&state.name)
+                .and_modify(|p| *p = p.min(state.position))
+                .or_insert(state.position);
+        }
         scored.sort_by(|&(a, score_a), &(b, score_b)| {
             let (a, b) = (&self.entries[a].issue, &self.entries[b].issue);
             let by_score = if ranked {
@@ -683,6 +692,11 @@ impl App {
             };
             by_score
                 .then(state_rank(a.state.kind).cmp(&state_rank(b.state.kind)))
+                .then(
+                    state_position[a.state.name.as_str()]
+                        .total_cmp(&state_position[b.state.name.as_str()]),
+                )
+                .then(a.state.name.cmp(&b.state.name))
                 .then(a.priority.sort_rank().cmp(&b.priority.sort_rank()))
                 .then(b.updated_at.cmp(&a.updated_at))
         });
@@ -694,16 +708,19 @@ impl App {
                     .position(|&i| self.entries[i].key() == key)
             })
             .unwrap_or(0);
-        self.table.select(if self.visible.is_empty() {
+        self.selected = if self.visible.is_empty() {
             None
         } else {
             Some(position.min(self.visible.len() - 1))
-        });
+        };
+    }
+
+    pub fn is_searching(&self) -> bool {
+        !self.query.trim().is_empty()
     }
 
     pub fn selected(&self) -> Option<&Entry> {
-        self.table
-            .selected()
+        self.selected
             .and_then(|i| self.visible.get(i))
             .map(|&i| &self.entries[i])
     }
@@ -719,7 +736,7 @@ impl App {
         }) else {
             return false;
         };
-        self.table.select(Some(row));
+        self.selected = Some(row);
         true
     }
 
@@ -761,9 +778,9 @@ impl App {
         if self.visible.is_empty() {
             return;
         }
-        let current = self.table.selected().unwrap_or(0) as isize;
+        let current = self.selected.unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, self.visible.len() as isize - 1);
-        self.table.select(Some(next as usize));
+        self.selected = Some(next as usize);
         self.detail_scroll = 0;
     }
 
@@ -834,10 +851,13 @@ impl App {
                 if !in_list {
                     return;
                 }
-                let row = self.hitboxes.list_offset + usize::from(at.y - self.hitboxes.list.y);
-                if row >= self.visible.len() {
+                let Some(&Some(row)) = self
+                    .hitboxes
+                    .list_rows
+                    .get(usize::from(at.y - self.hitboxes.list.y))
+                else {
                     return;
-                }
+                };
                 let now = Instant::now();
                 let repeated = self.last_click.is_some_and(|(time, last)| {
                     last == row && now.duration_since(time) <= DOUBLE_CLICK
@@ -847,8 +867,8 @@ impl App {
                     self.open_dispatch();
                 } else {
                     self.last_click = Some((now, row));
-                    if self.table.selected() != Some(row) {
-                        self.table.select(Some(row));
+                    if self.selected != Some(row) {
+                        self.selected = Some(row);
                         self.detail_scroll = 0;
                     }
                 }
@@ -1882,10 +1902,10 @@ mod tests {
         let mut app = app();
         load(&mut app, 0, three_issues());
         app.on_key(key(KeyCode::Down));
-        assert_eq!(app.table.selected(), Some(1));
+        assert_eq!(app.selected, Some(1));
         type_text(&mut app, "billing");
         assert_eq!(titles(&app), ["Add billing page"]);
-        assert_eq!(app.table.selected(), Some(0));
+        assert_eq!(app.selected, Some(0));
     }
 
     #[test]
@@ -2087,7 +2107,7 @@ mod tests {
             Saved::Updated,
         );
         assert_eq!(app.selected().unwrap().issue.id, "2");
-        assert_eq!(app.table.selected(), Some(0));
+        assert_eq!(app.selected, Some(0));
     }
 
     #[test]

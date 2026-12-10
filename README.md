@@ -3,8 +3,9 @@
 A terminal UI for the Linear issues assigned to you across several Linear
 workspaces, with one [Rex](https://www.superlogical.com/rex) session per issue.
 
-The screen is a fuzzy-searchable list of your open issues above the selected
-issue's details, one Linear workspace at a time. It opens on
+The screen is a fuzzy-searchable list of your open issues, grouped by status,
+above the selected issue's details, one Linear workspace at a time. While you
+search, the list is flat and ranked by match. It opens on
 `default_workspace` (or the first workspace in the config), and `tab` switches
 to the next. Start typing to search. Press Enter on an issue:
 
