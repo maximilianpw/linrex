@@ -12,8 +12,16 @@ const PLACEHOLDERS: [&str; 6] = [
     "{title}",
     "{dir}",
 ];
+const REPO_PLACEHOLDERS: [&str; 2] = ["{repo}", "{path}"];
 
 pub fn validate(field: &str, template: &[String]) -> Result<()> {
+    let window = field == "window";
+    let allowed: Vec<&str> = PLACEHOLDERS
+        .iter()
+        .copied()
+        .filter(|&p| p != "{dir}" || field == "create")
+        .chain(REPO_PLACEHOLDERS.iter().copied().filter(|_| window))
+        .collect();
     let Some(program) = template.first() else {
         bail!("{field} must name a program");
     };
@@ -27,11 +35,10 @@ pub fn validate(field: &str, template: &[String]) -> Result<()> {
                 break;
             };
             let placeholder = &rest[start..start + end + 1];
-            if !PLACEHOLDERS.contains(&placeholder) || (field == "locate" && placeholder == "{dir}")
-            {
+            if !allowed.contains(&placeholder) {
                 bail!(
                     "{placeholder} cannot be used in {field}; use {}",
-                    PLACEHOLDERS.join(", ")
+                    allowed.join(", ")
                 );
             }
             rest = &rest[start + end + 1..];
@@ -93,6 +100,16 @@ pub struct LocatedRepo {
     pub path: PathBuf,
 }
 
+impl LocatedRepo {
+    pub fn expand(&self, template: &[String]) -> Vec<String> {
+        let path = self.path.to_string_lossy();
+        template
+            .iter()
+            .map(|arg| arg.replace("{repo}", &self.name).replace("{path}", &path))
+            .collect()
+    }
+}
+
 pub fn locate(argv: &[String]) -> Result<Option<Located>> {
     let (program, args) = argv.split_first().context("locate is empty")?;
     let output = Command::new(program)
@@ -107,10 +124,23 @@ pub fn locate(argv: &[String]) -> Result<Option<Located>> {
     Ok(Some(located))
 }
 
+pub fn open_window(argv: &[String]) -> Result<()> {
+    let (program, args) = argv.split_first().context("window is empty")?;
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .with_context(|| format!("could not run `{program}`"))?;
+    if !status.success() {
+        bail!("`{}` failed with {status}", argv.join(" "));
+    }
+    Ok(())
+}
+
 pub enum Finish<'a> {
     Dir(&'a Path),
     Locate {
         locate: &'a [String],
+        window: &'a [String],
         linrex: &'a Path,
     },
 }
@@ -146,16 +176,28 @@ exec "$@"
 "#
             )
         }
-        Finish::Locate { locate, linrex } => {
+        Finish::Locate {
+            locate,
+            window,
+            linrex,
+        } => {
+            let json = |argv: &[String]| {
+                shell_quote(&serde_json::to_string(argv).unwrap_or_else(|_| "[]".to_owned()))
+            };
             let locate_line = quote_all(locate);
-            let locate_json =
-                shell_quote(&serde_json::to_string(locate).unwrap_or_else(|_| "[]".to_owned()));
-            let linrex = shell_quote(&linrex.to_string_lossy());
+            let mut handover = format!(
+                "{} enter-workspace --locate {}",
+                shell_quote(&linrex.to_string_lossy()),
+                json(locate)
+            );
+            if !window.is_empty() {
+                handover.push_str(&format!(" --window {}", json(window)));
+            }
             format!(
                 r#"if ! {locate_line} >/dev/null 2>&1; then
   {create_line} || {on_failure}
 fi
-exec {linrex} enter-workspace --locate {locate_json} -- "$@"
+exec {handover} -- "$@"
 "#
             )
         }
@@ -229,6 +271,9 @@ mod tests {
         assert!(validate("create", &["{dir}".into()]).is_err());
         assert!(validate("create", &["tool".into(), "{dir}".into()]).is_ok());
         assert!(validate("locate", &["tool".into(), "{dir}".into()]).is_err());
+        assert!(validate("window", &["tool".into(), "{path}".into()]).is_ok());
+        assert!(validate("window", &["tool".into(), "{dir}".into()]).is_err());
+        assert!(validate("create", &["tool".into(), "{repo}".into()]).is_err());
     }
 
     fn run(root: &Path, create: &[String]) -> (String, std::process::ExitStatus) {
@@ -347,6 +392,7 @@ mod tests {
             &[create_cmd, "eng-7".into()],
             &Finish::Locate {
                 locate: &locate_argv,
+                window: &["open".into(), "{path}".into()],
                 linrex: Path::new(&linrex),
             },
             &["agent".into(), "it's the prompt".into()],
@@ -358,7 +404,7 @@ mod tests {
         let calls = std::fs::read_to_string(&log).unwrap();
         let calls: Vec<&str> = calls.lines().collect();
         let handover = format!(
-            "linrex enter-workspace --locate [\"{}\",\"eng-7\"] -- agent it's the prompt",
+            "linrex enter-workspace --locate [\"{}\",\"eng-7\"] --window [\"open\",\"{{path}}\"] -- agent it's the prompt",
             locate_argv[0]
         );
         assert_eq!(

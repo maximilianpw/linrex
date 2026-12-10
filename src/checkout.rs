@@ -56,6 +56,7 @@ pub struct Repo {
     pub vcs: VcsChoice,
     pub create: Vec<String>,
     pub locate: Vec<String>,
+    pub window: Vec<String>,
 }
 
 impl Repo {
@@ -72,6 +73,7 @@ impl Repo {
             vcs: VcsChoice::Auto,
             create: Vec::new(),
             locate: Vec::new(),
+            window: Vec::new(),
         }
     }
 

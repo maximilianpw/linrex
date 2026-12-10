@@ -55,6 +55,8 @@ enum Command {
     EnterWorkspace {
         #[arg(long)]
         locate: String,
+        #[arg(long)]
+        window: Option<String>,
         #[arg(last = true, required = true)]
         agent: Vec<String>,
     },
@@ -67,7 +69,11 @@ fn main() -> Result<()> {
         None => Config::default_path()?,
     };
     match cli.command {
-        Some(Command::EnterWorkspace { locate, agent }) => enter_workspace(&locate, &agent),
+        Some(Command::EnterWorkspace {
+            locate,
+            window,
+            agent,
+        }) => enter_workspace(&locate, window.as_deref(), &agent),
         Some(Command::ConfigPath) => {
             println!("{}", path.display());
             Ok(())
@@ -247,8 +253,8 @@ fn start(config: &Config, identifier: &str, flags: &StartFlags) -> Result<()> {
 
 /// Runs as the first window of an issue's Rex session once the workspace
 /// exists: one window per repo, then the agent replaces this process.
-fn enter_workspace(locate: &str, agent: &[String]) -> Result<()> {
-    let error = match open_workspace(locate, agent) {
+fn enter_workspace(locate: &str, window: Option<&str>, agent: &[String]) -> Result<()> {
+    let error = match open_workspace(locate, window, agent) {
         Ok(never) => match never {},
         Err(error) => error,
     };
@@ -257,16 +263,28 @@ fn enter_workspace(locate: &str, agent: &[String]) -> Result<()> {
     Err(std::process::Command::new(&shell).arg("-l").exec().into())
 }
 
-fn open_workspace(locate: &str, agent: &[String]) -> Result<std::convert::Infallible> {
+fn open_workspace(
+    locate: &str,
+    window: Option<&str>,
+    agent: &[String],
+) -> Result<std::convert::Infallible> {
     let argv: Vec<String> =
         serde_json::from_str(locate).context("--locate must be a JSON array of strings")?;
+    let window: Option<Vec<String>> = window
+        .map(serde_json::from_str)
+        .transpose()
+        .context("--window must be a JSON array of strings")?;
     let located = workspace_command::locate(&argv)?
         .with_context(|| format!("`{}` found no workspace", argv.join(" ")))?;
-    if let Ok(session) = std::env::var("REX_SESSION") {
-        for repo in &located.repos {
-            if let Err(error) = rex::Rex.open_window(&session, &repo.name, &repo.path) {
-                eprintln!("linrex: no window for {}: {error:#}", repo.name);
-            }
+    let session = std::env::var("REX_SESSION");
+    for repo in &located.repos {
+        let opened = match (&window, &session) {
+            (Some(template), _) => workspace_command::open_window(&repo.expand(template)),
+            (None, Ok(session)) => rex::Rex.open_window(session, &repo.name, &repo.path),
+            (None, Err(_)) => Ok(()),
+        };
+        if let Err(error) = opened {
+            eprintln!("linrex: no window for {}: {error:#}", repo.name);
         }
     }
     let (program, args) = agent.split_first().context("no agent command")?;

@@ -140,6 +140,8 @@ struct RawRepoConfig {
     create: Vec<String>,
     #[serde(default)]
     locate: Vec<String>,
+    #[serde(default)]
+    window: Vec<String>,
     workspace: Option<String>,
     #[serde(default)]
     teams: Vec<String>,
@@ -164,6 +166,12 @@ impl RepoConfig {
             }
             workspace_command::validate("locate", &raw.locate).with_context(context)?;
         }
+        if !raw.window.is_empty() {
+            if raw.locate.is_empty() {
+                bail!("{}: window needs a locate command", context());
+            }
+            workspace_command::validate("window", &raw.window).with_context(context)?;
+        }
         let naming = raw.naming.unwrap_or_else(|| {
             if created_by_command {
                 "{issue}"
@@ -185,6 +193,7 @@ impl RepoConfig {
                 vcs: raw.vcs,
                 create: raw.create,
                 locate: raw.locate,
+                window: raw.window,
                 ..defaults
             },
             workspace: raw.workspace,
@@ -550,6 +559,16 @@ mod tests {
             ))
             .is_err()
         );
+        let located = format!("{base}create = [\"t\"]\nlocate = [\"t\"]\n");
+        assert!(
+            Config::parse(&format!(
+                "{located}window = [\"rex\", \"do\", \"w\", \"dir={{path}}\", \"label={{repo}}\"]"
+            ))
+            .is_ok()
+        );
+        assert!(Config::parse(&format!("{base}create = [\"t\"]\nwindow = [\"t\"]")).is_err());
+        assert!(Config::parse(&format!("{located}window = [\"t\", \"{{dir}}\"]")).is_err());
+        assert!(Config::parse(&format!("{base}create = [\"t\", \"{{repo}}\"]")).is_err());
     }
 
     #[test]

@@ -168,12 +168,14 @@ pub fn start(
         };
         let create = workspace_command::expand(&options.repo.create, &values);
         let locate = workspace_command::expand(&options.repo.locate, &values);
+        let window = workspace_command::expand(&options.repo.window, &values);
         let linrex = std::env::current_exe().context("could not find the linrex executable")?;
         let finish = if locate.is_empty() {
             Finish::Dir(&checkout.path)
         } else {
             Finish::Locate {
                 locate: &locate,
+                window: &window,
                 linrex: &linrex,
             }
         };

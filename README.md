@@ -95,6 +95,14 @@ With `locate`, the session's first window runs `locate`, runs `create` if
 `locate` failed, then runs `locate` again, opens the repo windows, and starts
 the agent in `dir`.
 
+Each repo window is a plain shell. To lay it out yourself, add a `window`
+command. It runs inside the issue's session once per repo, in place of the
+shell window, for example to call a Rex action from your `init.lua`:
+
+```toml
+window = ["rex", "do", "project_window", "dir={path}", "label={repo}", "focus=false"]
+```
+
 | Placeholder | Value |
 | --- | --- |
 | `{issue}` | Lowercased identifier, `eng-123` |
@@ -102,7 +110,8 @@ the agent in `dir`.
 | `{branch}` | Linear's branch name, `sam/eng-123-fix-login-redirect` |
 | `{branch_words}` | The branch name's words after the identifier as separate arguments: `fix` `login` `redirect` |
 | `{title}` | The issue title |
-| `{dir}` | The folder the agent starts in (not available in `locate`) |
+| `{dir}` | The folder the agent starts in (only in `create`) |
+| `{repo}`, `{path}` | A located repo's name and folder (only in `window`) |
 
 ## Keys
 
