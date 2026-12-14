@@ -124,7 +124,7 @@ struct Client {
 #[derive(Debug, Deserialize)]
 struct ClientInfo {
     kind: String,
-    platform: String,
+    platform: Option<String>,
 }
 
 fn pick_app_client(clients: &[Client]) -> Option<&Client> {
@@ -133,9 +133,9 @@ fn pick_app_client(clients: &[Client]) -> Option<&Client> {
         .filter(|c| c.connection_state == "connected")
         .filter(|c| c.info.as_ref().is_some_and(|i| i.kind == "app"))
         .collect();
-    let local = std::env::consts::OS;
+    let local = Some(std::env::consts::OS);
     apps.iter()
-        .find(|c| c.info.as_ref().is_some_and(|i| i.platform == local))
+        .find(|c| c.info.as_ref().and_then(|i| i.platform.as_deref()) == local)
         .or(apps.first())
         .copied()
 }
@@ -149,7 +149,7 @@ mod tests {
             client_id: id.into(),
             info: Some(ClientInfo {
                 kind: kind.into(),
-                platform: platform.into(),
+                platform: Some(platform.into()),
             }),
             connection_state: state.into(),
         }
@@ -163,6 +163,18 @@ mod tests {
             client("stale", "app", std::env::consts::OS, "lost"),
             client("desk", "app", std::env::consts::OS, "connected"),
         ];
+        assert_eq!(pick_app_client(&clients).unwrap().client_id, "desk");
+    }
+
+    #[test]
+    fn accepts_clients_without_platform() {
+        let clients: Vec<Client> = serde_json::from_str(
+            r#"[
+                {"client_id":"cli", "info":{"kind":"cli"}, "connection_state":"connected"},
+                {"client_id":"desk", "info":{"kind":"app"}, "connection_state":"connected"}
+            ]"#,
+        )
+        .unwrap();
         assert_eq!(pick_app_client(&clients).unwrap().client_id, "desk");
     }
 
